@@ -120,7 +120,7 @@ struct PopoverView: View {
             VStack(alignment: .leading, spacing: 6) {
                 Text("Shortcuts").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 ForEach(KeyAction.allCases) { action in ShortcutRow(action: action) }
-                Text("Click a shortcut, then press the new keys. For modifiers only, hold them and release.")
+                Text("Click a shortcut, then press the new keys. For modifiers only, hold them and release. Left and right modifiers are separate keys.")
                     .font(.caption2).foregroundStyle(.tertiary)
             }
             .padding(.top, 2)
@@ -188,6 +188,7 @@ struct ShortcutRow: View {
     @State private var recording = false
     @State private var monitor: Any?
     @State private var pendingModifierMask: UInt32 = 0
+    @State private var heldModifierKeyCodes: Set<UInt32> = []
 
     var body: some View {
         HStack(spacing: 6) {
@@ -216,10 +217,11 @@ struct ShortcutRow: View {
         guard !recording else { return }
         recording = true
         pendingModifierMask = 0
+        heldModifierKeyCodes = []
         p.isRecordingShortcut = true
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
             if event.type == .flagsChanged {
-                let mask = KeyBindings.modifierMask(from: event.modifierFlags)
+                let mask = KeyBindings.updateHeldModifiers(&heldModifierKeyCodes, keyCode: UInt32(event.keyCode), flags: event.modifierFlags)
                 if mask == 0 {
                     if pendingModifierMask != 0 {
                         p.setShortcut(KeyShortcut(keyCode: KeyBindings.modifierOnlyKeyCode, modifiers: pendingModifierMask), for: action)
@@ -244,6 +246,7 @@ struct ShortcutRow: View {
             p.isRecordingShortcut = false
         }
         pendingModifierMask = 0
+        heldModifierKeyCodes = []
         if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
     }
 

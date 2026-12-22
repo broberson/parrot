@@ -379,6 +379,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }()
     var hotKeys: [UInt32: EventHotKeyRef] = [:]
     private var modifierMonitors: [Any] = []
+    private var heldModifierKeyCodes: Set<UInt32> = []
     private var lastModifierMask: UInt32 = 0
     private var modifierShortcutArmed = true
 
@@ -428,8 +429,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Fire a modifier-only shortcut once when its exact modifier set is pressed.
     func modifierFlagsChanged(_ event: NSEvent) {
-        let mask = KeyBindings.modifierMask(from: event.modifierFlags)
+        let mask = KeyBindings.updateHeldModifiers(&heldModifierKeyCodes, keyCode: UInt32(event.keyCode), flags: event.modifierFlags)
         if mask == 0 {
+            heldModifierKeyCodes.removeAll()
             lastModifierMask = 0
             modifierShortcutArmed = true
             return

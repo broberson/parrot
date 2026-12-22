@@ -68,6 +68,47 @@ enum KeyBindings {
     static let modifierOnlyKeyCode = UInt32.max
     /// Extra modifier bit for the Fn key, which Carbon's modifier mask does not include.
     static let fnKey: UInt32 = 1 << 20
+    /// Side bits distinguish the left and right copy of modifiers used as shortcuts.
+    static let leftControlBit: UInt32 = 1 << 21
+    static let rightControlBit: UInt32 = 1 << 22
+    static let leftOptionBit: UInt32 = 1 << 23
+    static let rightOptionBit: UInt32 = 1 << 24
+    static let leftShiftBit: UInt32 = 1 << 25
+    static let rightShiftBit: UInt32 = 1 << 26
+    static let leftCommandBit: UInt32 = 1 << 27
+    static let rightCommandBit: UInt32 = 1 << 28
+
+    /// Side bit for a modifier key code. flagsChanged events carry the key's own keyCode,
+    /// which is how the left and right copies are told apart; modifierFlags cannot do that.
+    static func sideBit(for keyCode: UInt32) -> UInt32? {
+        switch Int(keyCode) {
+        case kVK_Control: return leftControlBit
+        case kVK_RightControl: return rightControlBit
+        case kVK_Option: return leftOptionBit
+        case kVK_RightOption: return rightOptionBit
+        case kVK_Shift: return leftShiftBit
+        case kVK_RightShift: return rightShiftBit
+        case kVK_Command: return leftCommandBit
+        case kVK_RightCommand: return rightCommandBit
+        default: return nil
+        }
+    }
+
+    /// Modifier flag that a modifier key code controls.
+    static func modifierKind(for keyCode: UInt32) -> NSEvent.ModifierFlags? {
+        switch sideBit(for: keyCode) {
+        case leftControlBit?, rightControlBit?: return .control
+        case leftOptionBit?, rightOptionBit?: return .option
+        case leftShiftBit?, rightShiftBit?: return .shift
+        case leftCommandBit?, rightCommandBit?: return .command
+        default: break
+        }
+        switch Int(keyCode) {
+        case kVK_Function: return .function
+        case kVK_CapsLock: return .capsLock
+        default: return nil
+        }
+    }
 
     /// Defaults keep the original hard-coded shortcuts.
     static let defaultShortcuts: [KeyAction: KeyShortcut] = [
@@ -112,23 +153,75 @@ enum KeyBindings {
         return mask
     }
 
-    /// Action bound to a modifier-only shortcut with exactly this held mask, if any.
+    /// Update the held modifier key codes from a flagsChanged event and return the held mask
+    /// (Carbon modifiers plus Fn bit plus the side bits of the held modifier keys).
+    @discardableResult
+    static func updateHeldModifiers(_ held: inout Set<UInt32>, keyCode: UInt32, flags: NSEvent.ModifierFlags) -> UInt32 {
+        // A flagsChanged event toggles the key it names. Check the held set first so that
+        // releasing the left Option key while the right Option key stays down still releases it.
+        if held.contains(keyCode) {
+            held.remove(keyCode)
+        } else if let kind = modifierKind(for: keyCode), flags.contains(kind) {
+            held.insert(keyCode)
+        }
+        // Drop entries whose modifier is no longer held (e.g. after a missed release).
+        held = held.filter { code in
+            guard let kind = modifierKind(for: code) else { return false }
+            return flags.contains(kind)
+        }
+        return heldMask(from: flags, heldKeyCodes: held)
+    }
+
+    static func heldMask(from flags: NSEvent.ModifierFlags, heldKeyCodes: Set<UInt32>) -> UInt32 {
+        var mask = modifierMask(from: flags)
+        for code in heldKeyCodes { mask |= sideBit(for: code) ?? 0 }
+        return mask
+    }
+
+    static let sideGroups: [(UInt32, UInt32, UInt32)] = [
+        (UInt32(controlKey), leftControlBit, rightControlBit),
+        (UInt32(optionKey), leftOptionBit, rightOptionBit),
+        (UInt32(shiftKey), leftShiftBit, rightShiftBit),
+        (UInt32(cmdKey), leftCommandBit, rightCommandBit),
+    ]
+
+    /// True if a held modifier mask satisfies a shortcut's modifier mask. Shortcuts saved before
+    /// side bits existed (no side bit for a modifier) match either side of that modifier.
+    static func modifiersMatch(shortcut: UInt32, held: UInt32) -> Bool {
+        var normalized = held
+        for (_, left, right) in sideGroups where shortcut & (left | right) == 0 {
+            normalized &= ~(left | right)
+        }
+        return normalized == shortcut
+    }
+
+    /// Action bound to a modifier-only shortcut with this held mask, if any.
     static func modifierOnlyAction(mask: UInt32, bindings: [KeyAction: KeyShortcut]) -> KeyAction? {
         guard mask != 0 else { return nil }
-        for action in KeyAction.allCases {
-            if let sc = bindings[action], sc.isModifierOnly, sc.modifiers == mask { return action }
+        let candidates = KeyAction.allCases.compactMap { action -> (KeyAction, KeyShortcut)? in
+            guard let sc = bindings[action], sc.isModifierOnly else { return nil }
+            return (action, sc)
         }
-        return nil
+        // Prefer an exact side-specific match over a legacy shortcut that accepts either side.
+        if let exact = candidates.first(where: { $0.1.modifiers == mask }) { return exact.0 }
+        return candidates.first(where: { modifiersMatch(shortcut: $0.1.modifiers, held: mask) })?.0
     }
 
     static func label(keyCode: UInt32, modifiers: UInt32) -> String {
         var parts: [String] = []
         if modifiers & fnKey != 0 { parts.append("fn") }
         var symbols = ""
-        if modifiers & UInt32(controlKey) != 0 { symbols += "⌃" }
-        if modifiers & UInt32(optionKey) != 0 { symbols += "⌥" }
-        if modifiers & UInt32(shiftKey) != 0 { symbols += "⇧" }
-        if modifiers & UInt32(cmdKey) != 0 { symbols += "⌘" }
+        let order: [(UInt32, UInt32, UInt32, String)] = [
+            (UInt32(controlKey), leftControlBit, rightControlBit, "⌃"),
+            (UInt32(optionKey), leftOptionBit, rightOptionBit, "⌥"),
+            (UInt32(shiftKey), leftShiftBit, rightShiftBit, "⇧"),
+            (UInt32(cmdKey), leftCommandBit, rightCommandBit, "⌘"),
+        ]
+        for (base, left, right, symbol) in order where modifiers & base != 0 {
+            if modifiers & left != 0 { parts.append("Left \(symbol)") }
+            else if modifiers & right != 0 { parts.append("Right \(symbol)") }
+            else { symbols += symbol }
+        }
         if !symbols.isEmpty { parts.append(symbols) }
         let prefix = parts.joined(separator: " ")
         if keyCode == modifierOnlyKeyCode { return prefix.isEmpty ? "Not set" : prefix }
