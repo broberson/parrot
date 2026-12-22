@@ -18,11 +18,11 @@ done
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 if [ "${1:-}" = release ]; then
   for arch in arm64 x86_64; do
-    swiftc -O -parse-as-library -target "$arch-apple-macos14.0" Parrot.swift PopoverView.swift -o "$WORK/$arch"
+    swiftc -O -parse-as-library -target "$arch-apple-macos14.0" Parrot.swift PopoverView.swift Keybindings.swift -o "$WORK/$arch"
   done
   lipo -create "$WORK/arm64" "$WORK/x86_64" -output "$APP/Contents/MacOS/Parrot"
 else
-  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14.0" Parrot.swift PopoverView.swift -o "$APP/Contents/MacOS/Parrot"
+  swiftc -O -parse-as-library -target "$(uname -m)-apple-macos14.0" Parrot.swift PopoverView.swift Keybindings.swift -o "$APP/Contents/MacOS/Parrot"
 fi
 cp -R speakd.py models "$APP/Contents/Resources/"
 cat > "$APP/Contents/Info.plist" <<PLIST

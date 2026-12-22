@@ -57,7 +57,9 @@ struct PopoverView: View {
         if p.settingUpRuntime { return "Downloading the voice engine…" }
         if p.runtimeSetupFailed { return "Voice engine unavailable" }
         if !p.daemonReady { return "Loading voice model…" }
-        return ["speaking": "Speaking…", "paused": "Paused"][p.status] ?? "Select text anywhere and press ⌥Esc"
+        if let s = ["speaking": "Speaking…", "paused": "Paused"][p.status] { return s }
+        if let read = p.keybindings[.readOrStop] { return "Select text anywhere and press \(read.label)" }
+        return "Select text anywhere to read"
     }
 
     var permissionBanner: some View {
@@ -77,9 +79,9 @@ struct PopoverView: View {
     var playback: some View {
         HStack(spacing: 8) {
             if p.status != "idle" {
-                IconButton(symbol: "stop.fill", help: "Stop (Esc)") { p.stop() }
-                IconButton(symbol: "forward.end.fill", help: "Skip sentence") { p.skip() }
-                IconButton(symbol: p.status == "paused" ? "play.fill" : "pause.fill", help: "Pause or resume (⌥⇧Esc)") { p.togglePause() }
+                IconButton(symbol: "stop.fill", help: p.keybindings[.stopSpeaking].map { "Stop (\($0.label))" } ?? "Stop") { p.stop() }
+                IconButton(symbol: "forward.end.fill", help: p.keybindings[.skipSentence].map { "Skip sentence (\($0.label))" } ?? "Skip sentence") { p.skip() }
+                IconButton(symbol: p.status == "paused" ? "play.fill" : "pause.fill", help: p.keybindings[.pauseOrResume].map { "Pause or resume (\($0.label))" } ?? "Pause or resume") { p.togglePause() }
             }
             Spacer()
             if p.status == "idle" {
@@ -99,7 +101,7 @@ struct PopoverView: View {
     var speedControl: some View {
         HStack(spacing: 8) {
             Image(systemName: "tortoise.fill").foregroundStyle(.secondary).font(.caption)
-            Slider(value: Binding(get: { p.speed }, set: { p.speed = ($0 * 20).rounded() / 20 }), in: 0.5...2.5)
+            Slider(value: Binding(get: { p.speed }, set: { p.speed = ($0 * 20).rounded() / 20 }), in: 0.5...2.0)
             Image(systemName: "hare.fill").foregroundStyle(.secondary).font(.caption)
             Button("Reset") { p.speed = 1.25 }.buttonStyle(.link).font(.caption).opacity(p.speed == 1.25 ? 0 : 1)
         }
@@ -115,10 +117,11 @@ struct PopoverView: View {
                 Label(p.trusted ? "Allowed" : "Not allowed", systemImage: p.trusted ? "checkmark.circle.fill" : "xmark.circle.fill")
                     .foregroundStyle(p.trusted ? .green : .orange).font(.caption)
             }
-            VStack(alignment: .leading, spacing: 4) {
-                Shortcut(keys: "⌥ Esc", label: "Read selection, or stop")
-                Shortcut(keys: "⌥ ⇧ Esc", label: "Pause or resume")
-                Shortcut(keys: "Esc", label: "Stop while speaking")
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Shortcuts").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                ForEach(KeyAction.allCases) { action in ShortcutRow(action: action) }
+                Text("Click a shortcut, then press the new keys. For modifiers only, hold them and release.")
+                    .font(.caption2).foregroundStyle(.tertiary)
             }
             .padding(.top, 2)
         }
@@ -178,16 +181,72 @@ struct IconButton: View {
     }
 }
 
-struct Shortcut: View {
-    let keys: String, label: String
+/// One editable shortcut: click to record the next key press, or clear it.
+struct ShortcutRow: View {
+    @EnvironmentObject var p: Parrot
+    let action: KeyAction
+    @State private var recording = false
+    @State private var monitor: Any?
+    @State private var pendingModifierMask: UInt32 = 0
+
     var body: some View {
-        HStack {
-            Text(keys).font(.caption.monospaced())
-                .padding(.horizontal, 6).padding(.vertical, 2)
-                .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
-            Text(label).font(.caption).foregroundStyle(.secondary)
+        HStack(spacing: 6) {
+            Text(action.title).font(.caption).foregroundStyle(.secondary)
+            Spacer()
+            Button {
+                if recording { stopRecording() } else { startRecording() }
+            } label: {
+                Text(recording ? "Press keys…" : p.shortcutLabel(action))
+                    .font(.caption.monospaced())
+                    .padding(.horizontal, 6).padding(.vertical, 2)
+                    .background(recording ? Color.accentColor.opacity(0.25) : Color.secondary.opacity(0.15), in: RoundedRectangle(cornerRadius: 4))
+            }
+            .buttonStyle(.plain)
+            .help(recording ? "Press a key combination" : "Click to record a shortcut")
+            Button { p.setShortcut(nil, for: action) } label: { Image(systemName: "xmark.circle.fill") }
+                .buttonStyle(.borderless).foregroundStyle(.secondary)
+                .opacity(p.keybindings[action] == nil ? 0 : 1)
+                .disabled(p.keybindings[action] == nil)
+                .help("Clear shortcut")
+        }
+        .onDisappear { stopRecording() }
+    }
+
+    private func startRecording() {
+        guard !recording else { return }
+        recording = true
+        pendingModifierMask = 0
+        p.isRecordingShortcut = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { event in
+            if event.type == .flagsChanged {
+                let mask = KeyBindings.modifierMask(from: event.modifierFlags)
+                if mask == 0 {
+                    if pendingModifierMask != 0 {
+                        p.setShortcut(KeyShortcut(keyCode: KeyBindings.modifierOnlyKeyCode, modifiers: pendingModifierMask), for: action)
+                        stopRecording()
+                    }
+                } else if (mask & ~pendingModifierMask) != 0 {
+                    // Keep the largest held modifier set until all modifiers are released.
+                    pendingModifierMask = mask
+                }
+                return event
+            }
+            if event.isARepeat { return nil }
+            if let shortcut = KeyShortcut(event: event) { p.setShortcut(shortcut, for: action) }
+            stopRecording()
+            return nil
         }
     }
+
+    private func stopRecording() {
+        if recording {
+            recording = false
+            p.isRecordingShortcut = false
+        }
+        pendingModifierMask = 0
+        if let monitor { NSEvent.removeMonitor(monitor); self.monitor = nil }
+    }
+
 }
 
 /// Searchable voice dropdown with a preview button per voice.

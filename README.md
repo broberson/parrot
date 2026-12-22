@@ -31,7 +31,7 @@ Use it to listen to articles instead of reading them, proofread your own writing
 - 🎛️ **Full playback control.** Pause, resume, skip a sentence or stop, from hotkeys or the menu-bar popover.
 - 🧠 **Choose your model.** The fast model is built in; download Balanced (169 MB) or Best (310 MB) quality from Settings with one click.
 - 🗣️ **28 English voices.** American and British, female and male, each previewed when you pick it.
-- 🐇 **Adjustable speed** from 0.5× to 2.5×, applied from the next sentence.
+- 🐇 **Adjustable speed** from 0.5× to 2×, applied from the next sentence.
 - 🔗 **Launcher-friendly.** A `parrot://` URL scheme, with ready-made [Tinycast](https://github.com/douo/tinycast) commands.
 - 🔒 **Private.** Text never leaves your machine.
 
@@ -64,13 +64,14 @@ The source build also requires Accessibility permission. The same offline Fast m
 
 ## Usage
 
-| Action | Shortcut |
+| Action | Default shortcut |
 |---|---|
 | Read the selection, or stop if already speaking | **⌥ Esc** |
 | Pause or resume | **⌥ ⇧ Esc** |
 | Stop (only active while speaking) | **Esc** |
+| Skip sentence, speed up, slow down | Not set |
 
-Click the menu-bar icon for the popover: **Read Selection**, playback controls while speaking, a searchable **voice** picker with previews, and a **speed** slider. The gear opens **Settings**: model downloads, launch at login, Accessibility status and shortcuts. The icon fills in while speaking and shows a pause symbol when paused. Everything is remembered.
+Click the menu-bar icon for the popover: **Read Selection**, playback controls while speaking, a searchable **voice** picker with previews, and a **speed** slider. The gear opens **Settings**: model downloads, launch at login, Accessibility status and shortcuts. Change any shortcut by clicking it in Settings and pressing the new keys; shortcuts are saved and survive restart. The icon fills in while speaking and shows a pause symbol when paused. Everything is remembered.
 
 | Model | Size | Notes |
 |---|---|---|
@@ -181,7 +182,7 @@ For reading selected text aloud, yes: natural voices, adjustable speed and no su
 macOS 14 Sonoma or later. It's developed on Apple Silicon (M1, M2, M3, M4).
 
 **Can I change the voice and reading speed?**
-Yes. Pick from 28 American and British voices and set the speed from 0.5× to 2.5× in the menu-bar popover.
+Yes. Pick from 28 American and British voices and set the speed from 0.5× to 2× in the menu-bar popover.
 
 ## Contributing
 

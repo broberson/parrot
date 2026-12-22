@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+### Added
+
+- Customizable global shortcuts in Settings for reading/stopping, pause/resume, stop while speaking, skip, faster and slower. Defaults keep the existing shortcuts and choices are saved across restarts.
+
+### Fixed
+
+- Shortcuts can be modifier-only combinations such as Fn+Command: hold the modifiers and release them to record; they watch modifier events instead of using Carbon hotkeys.
+- Speed is limited to the voice engine's 0.5×–2.0× range; a higher saved speed (for example 2.25×) made every read fail with a synthesis error and reset to idle.
+- Audio no longer silently fails with the UI stuck on "speaking": stream and synthesis errors reset playback state, the output stream is reused while healthy and reopened only when the default output device changes, avoiding repeated PortAudio reinitialization that left later streams silent, voice changes are applied before preview speech, and playback status stays in sync with the daemon.
+
 ## [1.2.0] - 2026-11-18
 
 ### Added

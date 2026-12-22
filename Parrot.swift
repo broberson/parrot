@@ -3,6 +3,7 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Darwin
 import ServiceManagement
 import SwiftUI
 
@@ -11,11 +12,16 @@ let defaults = UserDefaults.standard
 let supportDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support/Parrot")
 
 /// Appends a line to ~/Library/Logs/Parrot.log for troubleshooting (never logs the text itself).
+/// Uses O_APPEND so lines from the app and the daemon never overwrite each other.
 func dbg(_ fmt: String, _ args: CVarArg...) {
     let line = "\(Date()) " + String(format: fmt, arguments: args) + "\n"
     let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Parrot.log")
-    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(line.data(using: .utf8)!); try? h.close() }
-    else { try? line.write(to: url, atomically: true, encoding: .utf8) }
+    guard let data = line.data(using: .utf8) else { return }
+    let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+    if fd >= 0 {
+        _ = data.withUnsafeBytes { write(fd, $0.baseAddress!, $0.count) }
+        close(fd)
+    }
 }
 
 func request(_ path: String, body: String = "", method: String = "POST", done: ((String?) -> Void)? = nil) {
@@ -91,8 +97,9 @@ final class Parrot: NSObject, ObservableObject, URLSessionDownloadDelegate {
 
     @Published var status = "idle" { didSet { if status != oldValue { onStatusChange?() } } }
     @Published var voices: [Voice] = []
-    @Published var voice = defaults.string(forKey: "voice") ?? "af_heart" { didSet { defaults.set(voice, forKey: "voice"); pushConfig() } }
-    @Published var speed = defaults.object(forKey: "speed") as? Double ?? 1.25 { didSet { defaults.set(speed, forKey: "speed"); pushConfig() } }
+    private var skipConfigPush = false
+    @Published var voice = defaults.string(forKey: "voice") ?? "af_heart" { didSet { defaults.set(voice, forKey: "voice"); if !skipConfigPush { pushConfig() } } }
+    @Published var speed = min(2.0, max(0.5, defaults.object(forKey: "speed") as? Double ?? 1.25)) { didSet { defaults.set(speed, forKey: "speed"); pushConfig() } }
     @Published var model = defaults.string(forKey: "model") ?? "fast" { didSet { defaults.set(model, forKey: "model"); pushConfig() } }
     @Published var downloads: [String: Double] = [:]  // model id → progress 0…1
     @Published var trusted = AXIsProcessTrusted()
@@ -102,8 +109,24 @@ final class Parrot: NSObject, ObservableObject, URLSessionDownloadDelegate {
     @Published var runtimeSetupFailed = false
     @Published var toast: String?
     @Published var showSettings = false
+    @Published var keybindings: [KeyAction: KeyShortcut] = KeyBindings.load(from: defaults) {
+        didSet { KeyBindings.save(keybindings, to: defaults); onKeybindingsChange?() }
+    }
+    @Published var isRecordingShortcut = false {
+        didSet { if oldValue != isRecordingShortcut { onKeybindingsChange?() } }
+    }
+
+    override init() {
+        super.init()
+        // The voice engine accepts only 0.5–2.0; replace an older out-of-range saved value.
+        if let saved = defaults.object(forKey: "speed") as? Double, saved != speed {
+            defaults.set(speed, forKey: "speed")
+        }
+    }
 
     var onStatusChange: (() -> Void)?
+    var onKeybindingsChange: (() -> Void)?
+    private var statusSeq = 0
     private var daemon: Process?
     private var runtimeSetup: Process?
     private var tasks: [String: URLSessionDownloadTask] = [:]
@@ -119,8 +142,9 @@ final class Parrot: NSObject, ObservableObject, URLSessionDownloadDelegate {
         guard daemon == nil, runtimeSetup == nil else { return }
         runtimeSetupFailed = false
         guard let bootstrap = Bundle.main.url(forResource: "bootstrap-runtime", withExtension: "sh") else {
-            // Source builds still use the environment installed by install.sh.
-            startDaemon(with: supportDir.appending(path: "venv/bin/python"))
+            // Source builds use runtime-v1 if present, else the environment installed by install.sh.
+            let runtimePython = supportDir.appending(path: "runtime-v1/bin/python")
+            startDaemon(with: FileManager.default.isExecutableFile(atPath: runtimePython.path) ? runtimePython : supportDir.appending(path: "venv/bin/python"))
             return
         }
 
@@ -190,6 +214,14 @@ final class Parrot: NSObject, ObservableObject, URLSessionDownloadDelegate {
         let p = Process()
         p.executableURL = python
         p.arguments = ["-I", Bundle.main.path(forResource: "speakd", ofType: "py")!]
+        // Keep daemon output (e.g. audio stream messages) in Parrot.log; O_APPEND avoids clobbering app lines.
+        let logURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/Parrot.log")
+        try? FileManager.default.createDirectory(at: logURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let logFD = open(logURL.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        if logFD >= 0 {
+            let log = FileHandle(fileDescriptor: logFD, closeOnDealloc: true)
+            p.standardOutput = log; p.standardError = log
+        }
         p.terminationHandler = { [weak self] _ in
             DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
                 guard let self, self.daemon != nil else { return }
@@ -223,10 +255,46 @@ final class Parrot: NSObject, ObservableObject, URLSessionDownloadDelegate {
         }
     }
 
-    func pushConfig() {
+    func pushConfig(done: (() -> Void)? = nil) {
         let m = voiceModels.first { $0.id == model && $0.installed } ?? voiceModels[0]
         let path = m.url.path.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? ""
-        request("config", body: "voice=\(voice)&speed=\(speed)&model=\(path)")
+        request("config", body: "voice=\(voice)&speed=\(speed)&model=\(path)") { _ in done?() }
+    }
+
+    // Status sync: never let a stale poll response overwrite newer local state.
+    func setStatus(_ s: String) {
+        statusSeq += 1
+        if status != s { status = s }
+    }
+    func pollStatus() {
+        statusSeq += 1
+        let seq = statusSeq
+        request("status", method: "GET") { [weak self] s in
+            DispatchQueue.main.async {
+                guard let self, let s, seq == self.statusSeq else { return }
+                if self.status != s { self.status = s }
+            }
+        }
+    }
+
+    // Keybindings
+    func shortcutLabel(_ action: KeyAction) -> String { keybindings[action]?.label ?? "Not set" }
+    func setShortcut(_ shortcut: KeyShortcut?, for action: KeyAction) {
+        if let shortcut, let other = keybindings.first(where: { $0.key != action && $0.value == shortcut })?.key {
+            show("\(shortcut.label) is used for \(other.title)")
+            return
+        }
+        if let shortcut { keybindings[action] = shortcut } else { keybindings.removeValue(forKey: action) }
+    }
+    func perform(_ action: KeyAction) {
+        switch action {
+        case .readOrStop: toggleSpeak()
+        case .pauseOrResume: togglePause()
+        case .stopSpeaking: stop()
+        case .skipSentence: skip()
+        case .faster: speed = min(2.0, ((speed + 0.25) * 4).rounded() / 4)
+        case .slower: speed = max(0.5, ((speed - 0.25) * 4).rounded() / 4)
+        }
     }
 
     // Playback
@@ -237,15 +305,21 @@ final class Parrot: NSObject, ObservableObject, URLSessionDownloadDelegate {
         guard let text = selectedText(), !text.isEmpty else { dbg("no selection"); NSSound.beep(); return }
         dbg("speaking %d chars", text.count)
         request("speak", body: text)
-        status = "speaking"
+        setStatus("speaking")
     }
-    func togglePause() { if status != "idle" { request("toggle-pause"); status = status == "paused" ? "speaking" : "paused" } }
+    func togglePause() { if status != "idle" { request("toggle-pause"); setStatus(status == "paused" ? "speaking" : "paused") } }
     func skip() { request("skip") }
-    func stop() { request("stop"); status = "idle" }
+    func stop() { request("stop"); setStatus("idle") }
     func preview(_ v: Voice) {
+        skipConfigPush = true
         voice = v.id
-        request("speak", body: "Hi, I'm \(v.name). This is how I sound.")
-        status = "speaking"
+        skipConfigPush = false
+        let line = "Hi, I'm \(v.name). This is how I sound."
+        // Apply the voice first, then speak, so the preview never races the config request.
+        pushConfig { [weak self] in
+            request("speak", body: line)
+            DispatchQueue.main.async { self?.setStatus("speaking") }
+        }
     }
 
     // Settings
@@ -303,7 +377,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         w.isOpaque = false; w.backgroundColor = .clear; w.level = .statusBar; w.ignoresMouseEvents = true
         return w
     }()
-    var escHotKey: EventHotKeyRef?
+    var hotKeys: [UInt32: EventHotKeyRef] = [:]
+    private var modifierMonitors: [Any] = []
+    private var lastModifierMask: UInt32 = 0
+    private var modifierShortcutArmed = true
 
     func applicationDidFinishLaunching(_ n: Notification) {
         dbg("launched trusted=%d", AXIsProcessTrusted())
@@ -320,41 +397,75 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         host.sizingOptions = .preferredContentSize  // popover follows the SwiftUI size, e.g. when switching pages
         popover.contentViewController = host
         parrot.onStatusChange = { [weak self] in self?.statusChanged() }
-        statusChanged()
+        parrot.onKeybindingsChange = { [weak self] in self?.applyKeybindings(notify: true) }
 
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
             var id = EventHotKeyID()
             GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                               nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
-            let p = Parrot.shared
-            switch id.id { case 1: p.toggleSpeak(); case 2: p.togglePause(); default: p.stop() }
+            if let action = KeyAction(hotKeyID: id.id) { Parrot.shared.perform(action) }
             return noErr
         }, 1, &spec, nil, nil)
-        register(kVK_Escape, optionKey, id: 1)
-        register(kVK_Escape, optionKey | shiftKey, id: 2)
+        // Carbon hotkeys need a normal key, so modifier-only shortcuts (e.g. fn+Command) are watched here.
+        if let local = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
+            self?.modifierFlagsChanged(event)
+            return event
+        }) { modifierMonitors.append(local) }
+        if let global = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged, handler: { [weak self] event in
+            self?.modifierFlagsChanged(event)
+        }) { modifierMonitors.append(global) }
 
-        // Poll so the icon, popover and bare-Esc hotkey track playback and permission changes.
+        statusChanged()
+
+        // Poll so the icon, popover and shortcuts track playback and permission changes.
         Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
             guard let p = self?.parrot else { return }
             if p.trusted != AXIsProcessTrusted() { p.trusted.toggle() }
-            request("status", method: "GET") { s in DispatchQueue.main.async { if let s { p.status = s } } }
+            p.pollStatus()
         }
     }
 
-    @discardableResult
-    func register(_ key: Int, _ mods: Int, id: UInt32) -> EventHotKeyRef? {
-        var ref: EventHotKeyRef?
-        RegisterEventHotKey(UInt32(key), UInt32(mods), EventHotKeyID(signature: 0x50525254, id: id), GetApplicationEventTarget(), 0, &ref)
-        return ref
+    /// Fire a modifier-only shortcut once when its exact modifier set is pressed.
+    func modifierFlagsChanged(_ event: NSEvent) {
+        let mask = KeyBindings.modifierMask(from: event.modifierFlags)
+        if mask == 0 {
+            lastModifierMask = 0
+            modifierShortcutArmed = true
+            return
+        }
+        guard mask != lastModifierMask else { return }
+        lastModifierMask = mask
+        guard modifierShortcutArmed, !parrot.isRecordingShortcut,
+              let action = KeyBindings.modifierOnlyAction(mask: mask, bindings: parrot.keybindings) else { return }
+        modifierShortcutArmed = false
+        if action == .stopSpeaking && parrot.status == "idle" { return }
+        parrot.perform(action)
+    }
+
+    /// Re-register every configured shortcut. "Stop while speaking" is only active while audio plays,
+    /// so a bare Esc never steals Esc from other apps.
+    func applyKeybindings(notify: Bool = false) {
+        for ref in hotKeys.values { UnregisterEventHotKey(ref) }
+        hotKeys.removeAll()
+        guard !parrot.isRecordingShortcut else { return }
+        for action in KeyAction.allCases {
+            if action == .stopSpeaking && parrot.status == "idle" { continue }
+            guard let sc = parrot.keybindings[action], !sc.isModifierOnly else { continue }
+            var ref: EventHotKeyRef?
+            let err = RegisterEventHotKey(sc.keyCode, sc.modifiers, EventHotKeyID(signature: 0x50525254, id: action.hotKeyID), GetApplicationEventTarget(), 0, &ref)
+            if err == noErr, let ref { hotKeys[action.hotKeyID] = ref }
+            else {
+                dbg("hotkey register failed action=%@ err=%d", action.rawValue, Int(err))
+                if notify { parrot.show("Couldn't register \(sc.label)") }
+            }
+        }
     }
 
     func statusChanged() {
         let symbol = ["speaking": "waveform.circle.fill", "paused": "pause.circle.fill"][parrot.status] ?? "waveform"
         item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Parrot")
-        // Plain Esc only stops speech while something is playing, so it never steals Esc otherwise.
-        if parrot.status == "idle", let ref = escHotKey { UnregisterEventHotKey(ref); escHotKey = nil }
-        if parrot.status != "idle", escHotKey == nil { escHotKey = register(kVK_Escape, 0, id: 3) }
+        applyKeybindings()
     }
 
     @objc func togglePopover() {
@@ -383,12 +494,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             case "open", "settings":
                 parrot.showSettings = url.host == "settings"
                 if !popover.isShown { togglePopover() }
-            case "pause": parrot.togglePause()
-            case "stop": parrot.stop()
-            case "skip": parrot.skip()
-            case "faster": parrot.speed = min(2.5, ((parrot.speed + 0.25) * 4).rounded() / 4)
-            case "slower": parrot.speed = max(0.5, ((parrot.speed - 0.25) * 4).rounded() / 4)
-            case "speed": if let v = Double(arg) { parrot.speed = min(2.5, max(0.5, v)) }
+            case "pause": parrot.perform(.pauseOrResume)
+            case "stop": parrot.perform(.stopSpeaking)
+            case "skip": parrot.perform(.skipSentence)
+            case "faster": parrot.perform(.faster)
+            case "slower": parrot.perform(.slower)
+            case "speed": if let v = Double(arg) { parrot.speed = min(2.0, max(0.5, v)) }
             case "voice": if parrot.voices.contains(where: { $0.id == arg }) { parrot.voice = arg }
             default: break
             }
